@@ -56,6 +56,8 @@ function mapSearchItem(raw: Record<string, unknown>): MusicItem | null {
   const mvPic = mvPicture(raw)
   const mvQualities = mvQualitiesFromFormats(String(pick(raw, 'FORMATS', 'formats') ?? ''))
   const lyric = cleanText(String(pick(raw, 'lrc', 'LRC', 'LYRIC') ?? '')).replace(/\s+/g, ' ').trim()
+  const playCount = Number(pick(raw, 'PLAYCNT', 'playcnt') ?? 0)
+  const original = String(pick(raw, 'originalsongtype', 'ORIGINALSONGTYPE') ?? '') === '1'
   return {
     id,
     title: title || '未知歌曲',
@@ -70,7 +72,23 @@ function mapSearchItem(raw: Record<string, unknown>): MusicItem | null {
     mvQualities,
     fileInfo,
     lrc: lyric || undefined,
+    original,
+    playCount: Number.isFinite(playCount) ? playCount : 0,
   }
+}
+
+/** 原唱在前，同一类里播放量高的在前。翻唱、现场、改编会靠后。 */
+function rankSearch(list: MusicItem[]): MusicItem[] {
+  return list
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      const original = Number(Boolean(b.item.original)) - Number(Boolean(a.item.original))
+      if (original) return original
+      const hot = (b.item.playCount || 0) - (a.item.playCount || 0)
+      if (hot) return hot
+      return a.index - b.index
+    })
+    .map((row) => row.item)
 }
 
 const IMAGE_LADDER = [1000, 700, 500, 300, 120]
@@ -200,7 +218,7 @@ export async function searchMusic(
   const list = (pick(data, 'abslist', 'list') as Record<string, unknown>[] | undefined) ?? []
   const total = Number(pick(data, 'TOTAL', 'total', 'HIT', 'hit') ?? list.length) || 0
   return {
-    list: list.map(mapSearchItem).filter((x): x is MusicItem => !!x),
+    list: rankSearch(list.map(mapSearchItem).filter((x): x is MusicItem => !!x)),
     total,
     pn,
     rn,

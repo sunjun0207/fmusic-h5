@@ -30,6 +30,8 @@ export type MusicItem = {
   mvQualities?: string[]
   fileInfo?: string
   lrc?: string
+  original?: boolean
+  playCount?: number
 }
 
 export type LyricLine = {

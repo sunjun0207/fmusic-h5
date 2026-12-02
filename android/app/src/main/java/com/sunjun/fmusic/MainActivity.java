@@ -3,6 +3,8 @@ package com.sunjun.fmusic;
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.projection.MediaProjectionConfig;
+import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebView;
@@ -13,6 +15,8 @@ import com.getcapacitor.BridgeActivity;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
+
+    private static final int CAPTURE_REQUEST = 4111;
 
     private boolean hooksInstalled;
     private boolean askedNotification;
@@ -50,6 +54,7 @@ public class MainActivity extends BridgeActivity {
         installHooks();
         askNotification();
         deliverCommand(getIntent());
+        FMusicRecognize.resume(this);
     }
 
     @Override
@@ -63,6 +68,22 @@ public class MainActivity extends BridgeActivity {
         if (intent == null) return;
         String command = intent.getStringExtra(PlaybackService.EXTRA_COMMAND);
         if (command == null || command.isEmpty()) return;
+        if ("recognize-mic".equals(command)) {
+            intent.removeExtra(PlaybackService.EXTRA_COMMAND);
+            FMusicRecognize.requestMic(this);
+            return;
+        }
+        if ("recognize-capture".equals(command)) {
+            intent.removeExtra(PlaybackService.EXTRA_COMMAND);
+            if (Build.VERSION.SDK_INT < 29) return;
+            MediaProjectionManager manager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            if (manager == null) return;
+            Intent capture = Build.VERSION.SDK_INT >= 34
+                ? manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForUserChoice())
+                : manager.createScreenCaptureIntent();
+            startActivityForResult(capture, CAPTURE_REQUEST);
+            return;
+        }
         if (getBridge() == null || getBridge().getWebView() == null) return;
         intent.removeExtra(PlaybackService.EXTRA_COMMAND);
         WebView webView = getBridge().getWebView();
@@ -80,6 +101,25 @@ public class MainActivity extends BridgeActivity {
         askedNotification = true;
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return;
         ActivityCompat.requestPermissions(this, new String[] { Manifest.permission.POST_NOTIFICATIONS }, 4108);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != CAPTURE_REQUEST) return;
+        if (resultCode == RESULT_OK && data != null) {
+            moveTaskToBack(true);
+            RecognizeService.acceptProjection(this, resultCode, data);
+            return;
+        }
+        RecognizeService.captureDenied(this);
+        moveTaskToBack(true);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 4110) RecognizeService.finishEnable(this);
     }
 
     @Override
@@ -113,6 +153,7 @@ public class MainActivity extends BridgeActivity {
         webView.addJavascriptInterface(new DownloadBridge(this), "FMusicDownload");
         webView.addJavascriptInterface(new ScreenBridge(this, webView), "FMusicScreen");
         webView.addJavascriptInterface(new FMusicAudio(this, webView), "FMusicAudio");
+        webView.addJavascriptInterface(new FMusicRecognize(this), "FMusicRecognize");
         hooksInstalled = true;
     }
 }

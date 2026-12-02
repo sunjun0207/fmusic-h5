@@ -3305,6 +3305,42 @@ img {
   background: var(--card-2);
 }
 
+.setting-toggle {
+  flex: none;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--card-2);
+  color: var(--text-2);
+}
+
+.setting-toggle.is-on {
+  background: rgba(226, 181, 106, 0.45);
+  color: #7a4c1c;
+}
+
+.setting-recognize {
+  align-items: center;
+}
+
+.setting-recognize-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.setting-recognize .song-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: unset;
+  line-height: 1.55;
+}
+
+.setting-recognize .setting-toggle {
+  flex: none;
+  flex-shrink: 0;
+  white-space: nowrap;
+  align-self: center;
+}
+
 .about-brand {
   margin-bottom: 14px;
   padding: 20px;

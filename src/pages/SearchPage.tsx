@@ -144,7 +144,7 @@ export function SearchPage({ active, noMvStamp }: Props) {
       setSuggesting(true)
       Promise.all([
         searchKey(q).catch(() => [] as string[]),
-        searchMusic(q, 0, 8)
+        searchMusic(q, 0, 20)
           .then((page) => page.list)
           .catch(() => [] as MusicItem[]),
       ])

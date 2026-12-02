@@ -150,6 +150,7 @@ public class PlaybackService extends Service {
     private boolean holdingVideo;
     private boolean inResume;
     private boolean pausedByFocus;
+    private boolean recognizeHold;
     private boolean hasFocus;
     private boolean requestingFocus;
     private PowerManager.WakeLock wakeLock;
@@ -178,6 +179,30 @@ public class PlaybackService extends Service {
 
     static PlaybackService get() {
         return instance;
+    }
+
+    /** 识曲录音会抢走播放焦点，听的这几秒先别因此把歌停掉。 */
+    static void holdForRecognize() {
+        PlaybackService service = instance;
+        if (service == null) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            service.handler.post(PlaybackService::holdForRecognize);
+            return;
+        }
+        service.recognizeHold = true;
+        long until = SystemClock.elapsedRealtime() + 15000L;
+        if (until > service.ignoreFocusLossUntil) service.ignoreFocusLossUntil = until;
+    }
+
+    /** 听完后把音频模式和播放按钮恢复，避免暂停/继续点了没反应。 */
+    static void releaseRecognizeHold() {
+        PlaybackService service = instance;
+        if (service == null) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            service.handler.post(PlaybackService::releaseRecognizeHold);
+            return;
+        }
+        service.recoverAfterRecognize();
     }
 
     static void rememberMeta(String title, String artist, String cover) {
@@ -1296,12 +1321,11 @@ public class PlaybackService extends Service {
         showForeground();
         MediaPlayer next = new MediaPlayer();
         player = next;
-        next.setAudioAttributes(
-            new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-        );
+        AudioAttributes.Builder playbackAudio = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
+        if (Build.VERSION.SDK_INT >= 29) playbackAudio.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_ALL);
+        next.setAudioAttributes(playbackAudio.build());
         next.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
         armTransition();
         next.setOnPreparedListener(ready -> {
@@ -1515,7 +1539,7 @@ public class PlaybackService extends Service {
             handler.post(() -> onFocus(change));
             return;
         }
-        if (holdingVideo || requestingFocus) return;
+        if (holdingVideo || requestingFocus || recognizeHold) return;
         if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) return;
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             if (SystemClock.elapsedRealtime() < ignoreFocusLossUntil) return;
@@ -1534,6 +1558,46 @@ public class PlaybackService extends Service {
                 resume();
             }
         }
+    }
+
+    private void recoverAfterRecognize() {
+        recognizeHold = false;
+        if (audioManager != null) {
+            try {
+                audioManager.setMode(AudioManager.MODE_NORMAL);
+            } catch (Exception ignored) {}
+        }
+        if (holdingVideo || player == null) {
+            showForeground();
+            return;
+        }
+        if (userPaused || !wantPlaying) {
+            pausedByFocus = false;
+            if (safePlaying()) pausePlayer();
+            else showForeground();
+            return;
+        }
+        pausedByFocus = false;
+        requestFocus();
+        if (!prepared || completed) {
+            showForeground();
+            return;
+        }
+        if (!safePlaying()) {
+            try {
+                if (session != null) session.setActive(true);
+                player.start();
+            } catch (IllegalStateException error) {
+                playingAudio = false;
+                emit("paused", position(), duration(), "");
+                showForeground();
+                return;
+            }
+        }
+        playingAudio = true;
+        emit("playing", position(), duration(), "");
+        watch();
+        showForeground();
     }
 
     private void holdWake() {

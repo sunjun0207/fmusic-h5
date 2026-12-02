@@ -24,7 +24,7 @@ import {
   saveTrackFile,
   type PendingDownload,
 } from './lib/download'
-import { coverUrl, getAvailableMvQualities, getLyric, getMvUrl, getPlayMeta, getUpdate, postAccess, resolveMvInfo } from './lib/api'
+import { coverUrl, getAvailableMvQualities, getLyric, getMvUrl, getPlayMeta, getUpdate, postAccess, resolveMvInfo, searchMusic } from './lib/api'
 import { AppContext, type AppActions, type SongMenuExtra } from './lib/appContext'
 import { friendlyError, PICKS, TEXT } from './lib/brand'
 import { applyMediaLevel, getLevels, LEVELS_EVENT } from './lib/levels'
@@ -159,6 +159,65 @@ async function resolveNativeTrack(
   const meta = await getPlayMeta(result.item.id, getSettings().quality)
   if (!meta.url) return null
   return { item: result.item, url: meta.url, history: result.history, fetchedAt: Date.now() }
+}
+
+function plainSong(text: string) {
+  return text.toLowerCase().replace(/\s+/g, '').replace(/[^\u4e00-\u9fa5a-z0-9]+/gi, '')
+}
+
+function baseSong(text: string) {
+  return plainSong(text.replace(/[（(][^）)]*[）)]/g, ''))
+}
+
+function songVersion(text: string) {
+  const found = text.match(/[（(]([^）)]+)[）)]/)
+  return found ? plainSong(found[1]) : ''
+}
+
+/** 识别结果只播放歌名、版本、演唱者都对得上的那一首，对不上就不拿别的歌顶上。 */
+function recognizeScore(item: MusicItem, title: string, artist: string) {
+  const want = plainSong(title)
+  const name = plainSong(item.title)
+  const wantBase = baseSong(title)
+  const nameBase = baseSong(item.title)
+  if (!want || !name) return 0
+  let score = 0
+  if (name === want) score += 120
+  else if (wantBase.length >= 2 && nameBase === wantBase) score += 80
+  else return 0
+  const wantArtist = plainSong(artist)
+  const gotArtist = plainSong(item.artist)
+  if (wantArtist && gotArtist) {
+    if (gotArtist.includes(wantArtist) || wantArtist.includes(gotArtist)) score += 60
+    else score -= 40
+  }
+  const wantVersion = songVersion(title)
+  const gotVersion = songVersion(item.title)
+  if (wantVersion && gotVersion) score += wantVersion === gotVersion ? 30 : -25
+  else if (wantVersion && !gotVersion) score -= 15
+  return score
+}
+
+async function findRecognizedSong(title: string, artist: string) {
+  const base = title.replace(/[（(][^）)]*[）)]/g, '').replace(/\s+/g, ' ').trim()
+  const queries = Array.from(new Set([title, base, artist ? `${base || title} ${artist}` : ''].filter(Boolean)))
+  const pages = await Promise.all(
+    queries.map((query) => searchMusic(query, 0, 30).then((page) => page.list).catch(() => [] as MusicItem[])),
+  )
+  const seen = new Set<string>()
+  const songs: MusicItem[] = []
+  for (const list of pages) {
+    for (const item of list) {
+      if (seen.has(item.id)) continue
+      seen.add(item.id)
+      songs.push(item)
+    }
+  }
+  return songs
+    .map((item) => ({ item, score: recognizeScore(item, title, artist) }))
+    .filter((row) => row.score >= 80)
+    .sort((a, b) => b.score - a.score)
+    .map((row) => row.item)
 }
 
 export default function App() {
@@ -1103,6 +1162,22 @@ export default function App() {
           .catch(() => {
             if (currentRef.current?.id === song.id) noteNativeLyrics([])
           })
+      } else if (command.startsWith('recognize\n')) {
+        const parts = command.split('\n')
+        const title = (parts[1] || '').trim()
+        const artist = (parts[2] || '').trim()
+        if (!title || title === '未知歌曲' || title === '没有认出这首歌' || title === '正在听…' || title === '已取消') return
+        void findRecognizedSong(title, artist)
+          .then((list) => {
+            const song = list[0]
+            if (!song) {
+              notify('曲库里没有找到这首歌')
+              return
+            }
+            playFromList(song, list)
+            notify(`正在播放 ${song.title}`)
+          })
+          .catch((error) => notify(friendlyError(error)))
       } else if (command === 'favorite' || command.startsWith('favorite:')) {
         const song = currentRef.current
         if (!song) return
@@ -1118,7 +1193,7 @@ export default function App() {
     }
     window.addEventListener('fmusic-native-command', onCommand)
     return () => window.removeEventListener('fmusic-native-command', onCommand)
-  }, [playRelative, togglePlay, stopPlayback, bumpLibrary, notify, ensurePlay, primeNativeQueue])
+  }, [playRelative, togglePlay, stopPlayback, bumpLibrary, notify, ensurePlay, primeNativeQueue, playFromList])
 
   useEffect(() => {
     if (!hasNativeAudio()) return

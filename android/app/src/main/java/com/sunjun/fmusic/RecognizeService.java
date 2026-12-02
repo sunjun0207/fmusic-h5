@@ -385,7 +385,7 @@ public class RecognizeService extends Service {
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         cardTitle = label(16, "#2C261C", true);
-        cardTitle.setMaxLines(2);
+        cardTitle.setMaxLines(4);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         titleParams.rightMargin = dp(8);
         cardTitle.setLayoutParams(titleParams);
@@ -670,8 +670,7 @@ public class RecognizeService extends Service {
             try {
                 JSONObject song = requestMatch(fp);
                 if (song != null) {
-                    title = clean(song.optString("name"));
-                    if (!songLike(title)) title = clean(song.optString("songName"));
+                    title = fullerTitle(song);
                     artist = artistOf(song);
                 }
             } catch (Exception ignored) {
@@ -721,7 +720,116 @@ public class RecognizeService extends Service {
         JSONObject first = result.optJSONObject(0);
         if (first == null) return null;
         JSONObject song = first.optJSONObject("song");
-        return song == null ? first : song;
+        if (song == null) song = first;
+        long id = song.optLong("id", first.optLong("songId", 0));
+        if (id > 0) {
+            JSONObject detail = fetchSong(id);
+            if (detail != null) return detail;
+        }
+        return song;
+    }
+
+    private JSONObject fetchSong(long id) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL("https://music.163.com/api/song/detail/?id=" + id + "&ids=%5B" + id + "%5D").openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setRequestProperty("Referer", "https://music.163.com/");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (conn.getResponseCode() >= 400) return null;
+            JSONObject root = new JSONObject(readAll(conn.getInputStream()));
+            JSONArray songs = root.optJSONArray("songs");
+            if (songs == null || songs.length() == 0) return null;
+            return songs.optJSONObject(0);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String fullerTitle(JSONObject song) {
+        String name = polishTitle(firstText(song, "name", "songName"));
+        String alias = polishTitle(longestAlias(song));
+        if (!songLike(name)) return songLike(alias) ? alias : "";
+        if (!songLike(alias) || junkAlias(alias)) return name;
+        String base = stripParen(name);
+        String aliasBase = stripParen(alias);
+        if (aliasBase.length() > base.length() && (base.isEmpty() || aliasBase.contains(base))) return polishTitle(alias);
+        if (!compact(name).contains(compact(alias))) return polishTitle(name + "（" + alias + "）");
+        return name;
+    }
+
+    private static String longestAlias(JSONObject song) {
+        String best = "";
+        best = longer(best, firstText(song, "transName", "alias"));
+        best = longer(best, longestIn(song.optJSONArray("alia")));
+        best = longer(best, longestIn(song.optJSONArray("alias")));
+        best = longer(best, longestIn(song.optJSONArray("transNames")));
+        return best;
+    }
+
+    private static String longestIn(JSONArray list) {
+        if (list == null) return "";
+        String best = "";
+        for (int i = 0; i < list.length(); i++) {
+            Object value = list.opt(i);
+            if (!(value instanceof String) && !(value instanceof JSONObject)) continue;
+            String text = value instanceof JSONObject ? clean(((JSONObject) value).optString("name")) : clean((String) value);
+            text = polishTitle(text);
+            if (junkAlias(text)) continue;
+            best = longer(best, text);
+        }
+        return best;
+    }
+
+    private static String longer(String current, String next) {
+        if (!songLike(next)) return current;
+        return next.length() > current.length() ? next : current;
+    }
+
+    private static String firstText(JSONObject song, String... keys) {
+        if (song == null) return "";
+        for (String key : keys) {
+            if (song.isNull(key)) continue;
+            Object value = song.opt(key);
+            if (!(value instanceof String)) continue;
+            String text = polishTitle(clean((String) value));
+            if (songLike(text) && !junkAlias(text)) return text;
+        }
+        return "";
+    }
+
+    /** 别名如果是 ["cover"] 这种数组原文，不能拼进歌名。 */
+    private static boolean junkAlias(String text) {
+        String plain = compact(text);
+        if (plain.isEmpty()) return true;
+        if (text.indexOf('[') >= 0 || text.indexOf(']') >= 0 || text.indexOf('{') >= 0 || text.indexOf('}') >= 0) return true;
+        if (text.indexOf('\'') >= 0 || text.indexOf('"') >= 0) return true;
+        return "cover".equals(plain) || "remix".equals(plain) || "null".equals(plain);
+    }
+
+    private static String polishTitle(String text) {
+        String next = clean(text);
+        String previous;
+        do {
+            previous = next;
+            next = next.replaceAll("(?i)[（(]\\s*\\[[^\\[\\]]{0,40}\\]\\s*[）)]", "");
+            next = next.replaceAll("(?i)\\['[^']{0,40}'\\]", "");
+            next = next.replaceAll("(?i)\\[\\\"[^\\\"]{0,40}\\\"\\]", "");
+            next = next.replaceAll("(?i)[（(]\\s*['\\\"]?\\s*cover\\s*['\\\"]?\\s*[）)]", "");
+            next = next.replaceAll("\\s{2,}", " ").trim();
+        } while (!next.equals(previous));
+        return next;
+    }
+
+    private static String stripParen(String text) {
+        return clean(text).replaceAll("[（(][^）)]*[）)]", "").trim();
+    }
+
+    private static String compact(String text) {
+        return clean(text).replace(" ", "").toLowerCase();
     }
 
     private static String readAll(InputStream input) throws Exception {
@@ -735,15 +843,26 @@ public class RecognizeService extends Service {
     }
 
     private static String artistOf(JSONObject song) {
-        JSONArray artists = song.optJSONArray("artists");
-        if (artists != null && artists.length() > 0) {
-            JSONObject artist = artists.optJSONObject(0);
-            if (artist != null) return clean(artist.optString("name"));
-        }
+        String joined = joinNames(song.optJSONArray("artists"));
+        if (joined.isEmpty()) joined = joinNames(song.optJSONArray("ar"));
+        if (!joined.isEmpty()) return joined;
         String single = clean(song.optString("artistName"));
-        if (!single.isEmpty()) return single;
+        if (songLike(single)) return single;
         JSONObject artist = song.optJSONObject("artist");
         return artist == null ? "" : clean(artist.optString("name"));
+    }
+
+    private static String joinNames(JSONArray artists) {
+        if (artists == null) return "";
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < artists.length() && i < 3; i++) {
+            Object value = artists.opt(i);
+            String name = value instanceof JSONObject ? clean(((JSONObject) value).optString("name")) : clean(String.valueOf(value));
+            if (!songLike(name)) continue;
+            if (out.length() > 0) out.append('、');
+            out.append(name);
+        }
+        return out.toString();
     }
 
     private float[] recordMic(int job) {
@@ -1064,7 +1183,7 @@ public class RecognizeService extends Service {
 
     private void loadResult() {
         SharedPreferences stored = prefs(this);
-        resultTitle = stored.getString(KEY_RESULT_TITLE, "");
+        resultTitle = polishTitle(stored.getString(KEY_RESULT_TITLE, ""));
         resultArtist = stored.getString(KEY_RESULT_ARTIST, "");
         resultSub = stored.getString(KEY_RESULT_SUB, "");
         hasResult = songLike(resultTitle);
@@ -1224,7 +1343,7 @@ public class RecognizeService extends Service {
 
     private static boolean songLike(String value) {
         String text = clean(value);
-        if (text.length() < 1 || text.length() > 60) return false;
+        if (text.length() < 1 || text.length() > 80) return false;
         if ("null".equalsIgnoreCase(text) || "未知".equals(text) || "未知歌曲".equals(text)) return false;
         return true;
     }

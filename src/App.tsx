@@ -174,33 +174,50 @@ function songVersion(text: string) {
   return found ? plainSong(found[1]) : ''
 }
 
-/** 识别结果只播放歌名、版本、演唱者都对得上的那一首，对不上就不拿别的歌顶上。 */
+function versionFamily(version: string) {
+  if (!version) return ''
+  if (version.includes('哼')) return 'hum'
+  if (version.includes('dj') || version.includes('原声')) return 'dj'
+  if (version.includes('live') || version.includes('现场')) return 'live'
+  return version
+}
+
+/** 歌名要能对上。识别名比较短时，允许曲库里更完整、版本也接近的那一首。 */
 function recognizeScore(item: MusicItem, title: string, artist: string) {
   const want = plainSong(title)
   const name = plainSong(item.title)
   const wantBase = baseSong(title)
   const nameBase = baseSong(item.title)
-  if (!want || !name) return 0
+  if (!want || !name || wantBase.length < 2) return 0
   let score = 0
-  if (name === want) score += 120
-  else if (wantBase.length >= 2 && nameBase === wantBase) score += 80
+  if (name === want) score += 200
+  else if (nameBase === wantBase) score += 150
+  else if (nameBase.startsWith(wantBase) || wantBase.startsWith(nameBase)) score += 90
   else return 0
   const wantArtist = plainSong(artist)
   const gotArtist = plainSong(item.artist)
   if (wantArtist && gotArtist) {
-    if (gotArtist.includes(wantArtist) || wantArtist.includes(gotArtist)) score += 60
-    else score -= 40
+    if (gotArtist.includes(wantArtist) || wantArtist.includes(gotArtist)) score += 70
+    else score -= 10
   }
   const wantVersion = songVersion(title)
   const gotVersion = songVersion(item.title)
-  if (wantVersion && gotVersion) score += wantVersion === gotVersion ? 30 : -25
-  else if (wantVersion && !gotVersion) score -= 15
+  const wantFamily = versionFamily(wantVersion)
+  const gotFamily = versionFamily(gotVersion)
+  if (wantVersion && gotVersion) {
+    if (wantVersion === gotVersion) score += 40
+    else if (wantFamily && wantFamily === gotFamily) score += 25
+    else score -= 20
+  } else if (wantVersion && !gotVersion) score -= 8
   return score
 }
 
 async function findRecognizedSong(title: string, artist: string) {
   const base = title.replace(/[（(][^）)]*[）)]/g, '').replace(/\s+/g, ' ').trim()
-  const queries = Array.from(new Set([title, base, artist ? `${base || title} ${artist}` : ''].filter(Boolean)))
+  const version = songVersion(title)
+  const queries = Array.from(
+    new Set([title, base, artist ? `${base || title} ${artist}` : '', version ? `${base || title} ${version}` : ''].filter(Boolean)),
+  )
   const pages = await Promise.all(
     queries.map((query) => searchMusic(query, 0, 30).then((page) => page.list).catch(() => [] as MusicItem[])),
   )
@@ -215,8 +232,8 @@ async function findRecognizedSong(title: string, artist: string) {
   }
   return songs
     .map((item) => ({ item, score: recognizeScore(item, title, artist) }))
-    .filter((row) => row.score >= 80)
-    .sort((a, b) => b.score - a.score)
+    .filter((row) => row.score >= 100)
+    .sort((a, b) => b.score - a.score || (b.item.playCount || 0) - (a.item.playCount || 0))
     .map((row) => row.item)
 }
 

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
@@ -19,7 +20,28 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                dispatchBack();
+            }
+        });
         installHooks();
+    }
+
+    /** 页面里的返回先退一层。已经在首页时回到桌面，不结束进程，播放继续。 */
+    private void dispatchBack() {
+        if (getBridge() == null || getBridge().getWebView() == null) {
+            moveTaskToBack(true);
+            return;
+        }
+        WebView view = getBridge().getWebView();
+        view.evaluateJavascript(
+            "(function(){try{return !!(window.__fmusicBack&&window.__fmusicBack())}catch(e){return false}})()",
+            value -> {
+                if (!"true".equals(value)) moveTaskToBack(true);
+            }
+        );
     }
 
     @Override

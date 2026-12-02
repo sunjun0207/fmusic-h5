@@ -16,7 +16,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 /** MV 全屏时把安装包转到横屏并铺满屏幕，退出后回到竖屏。 */
 public class ScreenBridge {
 
-    private static final int PAGE = Color.parseColor("#F4FAF8");
+    private static final int PAGE = Color.parseColor("#F6F0E4");
 
     private final Activity activity;
     private final WebView webView;

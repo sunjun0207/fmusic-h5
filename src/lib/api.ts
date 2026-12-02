@@ -55,6 +55,7 @@ function mapSearchItem(raw: Record<string, unknown>): MusicItem | null {
   const fileInfo = String(pick(raw, 'MINFO', 'mInfo') ?? '')
   const mvPic = mvPicture(raw)
   const mvQualities = mvQualitiesFromFormats(String(pick(raw, 'FORMATS', 'formats') ?? ''))
+  const lyric = cleanText(String(pick(raw, 'lrc', 'LRC', 'LYRIC') ?? '')).replace(/\s+/g, ' ').trim()
   return {
     id,
     title: title || '未知歌曲',
@@ -68,6 +69,7 @@ function mapSearchItem(raw: Record<string, unknown>): MusicItem | null {
     mvPic: mvPic || undefined,
     mvQualities,
     fileInfo,
+    lrc: lyric || undefined,
   }
 }
 
@@ -190,6 +192,10 @@ export async function searchMusic(
     rformat: 'json',
     encoding: 'utf8',
     vipver: '1',
+    // 歌名容错，歌词片段也能命中。结果里的 lrc 是匹配到的那一句。
+    newsearch: '1',
+    strategy: '2012',
+    iscorrect: '1',
   })
   const list = (pick(data, 'abslist', 'list') as Record<string, unknown>[] | undefined) ?? []
   const total = Number(pick(data, 'TOTAL', 'total', 'HIT', 'hit') ?? list.length) || 0

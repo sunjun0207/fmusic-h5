@@ -14,6 +14,9 @@ type NativeAudio = {
   setUpcoming?: (json: string, loop: boolean) => void
   setRepeatOne?: (on: boolean) => void
   playingUrl?: () => string
+  songId?: () => string
+  position?: () => number
+  playbackState?: () => string
 }
 
 export type NativeTrackInfo = {
@@ -68,6 +71,36 @@ export function prepareUpcoming(tracks: NativeTrackInfo[], loop: boolean) {
 
 export function prepareRepeatOne(on: boolean) {
   bridge()?.setRepeatOne?.(on)
+}
+
+export function nativeSongId() {
+  const id = bridge()?.songId?.()
+  return typeof id === 'string' ? id.replace(/^MUSIC_/i, '') : ''
+}
+
+export function nativePosition() {
+  const value = Number(bridge()?.position?.() ?? 0)
+  return Number.isFinite(value) ? value : 0
+}
+
+export function nativePlaybackState() {
+  const raw = bridge()?.playbackState?.()
+  if (!raw) return null
+  try {
+    const data = JSON.parse(raw) as { id?: string; title?: string; artist?: string; cover?: string; position?: number; playing?: boolean }
+    const id = String(data.id || '').replace(/^MUSIC_/i, '')
+    if (!id) return null
+    return {
+      id,
+      title: String(data.title || ''),
+      artist: String(data.artist || ''),
+      cover: String(data.cover || ''),
+      position: Number(data.position) || 0,
+      playing: data.playing === true,
+    }
+  } catch {
+    return null
+  }
 }
 
 export function currentNativeUrl() {
@@ -149,6 +182,15 @@ class NativeSongPlayer extends EventTarget {
 
   get paused() {
     return this.isPaused
+  }
+
+  adoptNative(playing: boolean, seconds: number) {
+    this.remote = true
+    this.time = Number.isFinite(seconds) ? seconds : 0
+    this.remote = false
+    this.isPaused = !playing
+    this.isEnded = false
+    this.readyState = Math.max(this.readyState, 1)
   }
 
   get ended() {

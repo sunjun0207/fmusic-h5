@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FireIcon, SearchIcon } from '../components/Icons'
 import { Pending } from '../components/Pending'
-import { SongRow } from '../components/SongRow'
+import { Marked, SongRow } from '../components/SongRow'
 import { postSearch, searchKey, searchMusic } from '../lib/api'
 import { useApp } from '../lib/appContext'
 import { friendlyError, TEXT } from '../lib/brand'
@@ -21,6 +21,46 @@ type Props = {
 }
 
 const PAGE_SIZE = 20
+
+type SuggestItem =
+  | { kind: 'lyric'; id: string; song: MusicItem }
+  | { kind: 'song'; id: string; song: MusicItem }
+  | { kind: 'word'; id: string; text: string }
+
+function compact(text: string) {
+  return text.replace(/\s+/g, '').toLowerCase()
+}
+
+function hasText(text: string, query: string) {
+  const needle = compact(query)
+  return needle.length > 0 && compact(text).includes(needle)
+}
+
+function buildSuggests(query: string, words: string[], songs: MusicItem[]): SuggestItem[] {
+  const seen = new Set<string>()
+  const unique = songs.filter((song) => {
+    if (seen.has(song.id)) return false
+    seen.add(song.id)
+    return true
+  })
+  const titled = unique.filter((song) => hasText(song.title, query) || hasText(song.artist, query))
+  const lyric = unique.filter((song) => song.lrc && hasText(song.lrc, query) && !titled.some((item) => item.id === song.id))
+  const rest = unique.filter((song) => !titled.some((item) => item.id === song.id) && !lyric.some((item) => item.id === song.id))
+  const ordered = titled.length ? [...titled, ...lyric, ...rest] : [...lyric, ...rest]
+  const items: SuggestItem[] = ordered.slice(0, 6).map((song) =>
+    lyric.some((item) => item.id === song.id)
+      ? { kind: 'lyric', id: `lyric:${song.id}`, song }
+      : { kind: 'song', id: `song:${song.id}`, song },
+  )
+  const covered = new Set(ordered.flatMap((song) => [compact(song.title), song.lrc ? compact(song.lrc) : '']))
+  for (const word of words) {
+    const key = compact(word)
+    if (!key || covered.has(key) || [...covered].some((item) => item && (item.includes(key) || key.includes(item)))) continue
+    items.push({ kind: 'word', id: `word:${word}`, text: word })
+    if (items.length >= 8) break
+  }
+  return items
+}
 
 /** 热搜：取飙升榜前十，点一下按歌名搜。 */
 function HotSearch({ onPick }: { onPick: (keyword: string) => void }) {
@@ -60,7 +100,7 @@ export function SearchPage({ active, noMvStamp }: Props) {
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [keyword, setKeyword] = useState('')
   const [history, setHistory] = useState<string[]>(() => getSearchHistory())
-  const [suggests, setSuggests] = useState<string[]>([])
+  const [suggests, setSuggests] = useState<SuggestItem[]>([])
   const [results, setResults] = useState<MusicItem[]>([])
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
@@ -102,10 +142,15 @@ export function SearchPage({ active, noMvStamp }: Props) {
     const seq = ++suggestSeq.current
     const timer = window.setTimeout(() => {
       setSuggesting(true)
-      searchKey(q)
-        .then((list) => {
+      Promise.all([
+        searchKey(q).catch(() => [] as string[]),
+        searchMusic(q, 0, 8)
+          .then((page) => page.list)
+          .catch(() => [] as MusicItem[]),
+      ])
+        .then(([words, songs]) => {
           if (seq !== suggestSeq.current) return
-          setSuggests(list)
+          setSuggests(buildSuggests(q, words, songs))
         })
         .catch(() => {
           if (seq !== suggestSeq.current) return
@@ -246,11 +291,38 @@ export function SearchPage({ active, noMvStamp }: Props) {
 
       {drafting && suggests.length > 0 ? (
         <div className="suggest-list" role="listbox">
-          {suggests.map((s) => (
-            <button key={s} type="button" className="suggest-item" role="option" onClick={() => void runSearch(s)}>
-              {s}
-            </button>
-          ))}
+          {suggests.map((item) =>
+            item.kind === 'word' ? (
+              <button key={item.id} type="button" className="suggest-item" role="option" onClick={() => void runSearch(item.text)}>
+                <span className="suggest-copy">
+                  <strong>
+                    <Marked text={item.text} query={draft} />
+                  </strong>
+                </span>
+              </button>
+            ) : (
+              <button
+                key={item.id}
+                type="button"
+                className={`suggest-item${item.kind === 'lyric' ? ' is-lyric' : ''}`}
+                role="option"
+                onClick={() => app.openMusic(item.song, suggests.flatMap((entry) => (entry.kind === 'word' ? [] : [entry.song])))}
+              >
+                <span className="suggest-copy">
+                  <strong>
+                    <Marked text={item.song.title} query={draft} />
+                  </strong>
+                  {item.song.artist ? <em>{item.song.artist}</em> : null}
+                  {item.kind === 'lyric' && item.song.lrc ? (
+                    <span className="suggest-lyric">
+                      <Marked text={item.song.lrc} query={draft} />
+                    </span>
+                  ) : null}
+                </span>
+                <i className="suggest-tag">{item.kind === 'lyric' ? '歌词' : '歌曲'}</i>
+              </button>
+            ),
+          )}
         </div>
       ) : null}
       {drafting && suggesting ? <Pending text="正在联想…" layout="inline" className="suggest-pending" /> : null}
@@ -308,6 +380,7 @@ export function SearchPage({ active, noMvStamp }: Props) {
               active={item.id === app.currentId}
               onClick={() => app.openMusic(item, results)}
               onPlayMv={app.playMv}
+              mark={query}
               onMore={(song) => app.openSongMenu(song, results)}
             />
           ))

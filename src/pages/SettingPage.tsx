@@ -92,7 +92,7 @@ export function SettingPage() {
         </div>
         <div className="setting-row">
           <div>版本</div>
-          <div className="song-sub">{APP_VERSION} {hasNativeNet() || isNativeApp() ? 'Android · 47' : 'H5'}</div>
+          <div className="song-sub">{APP_VERSION} {hasNativeNet() || isNativeApp() ? 'Android · 49' : 'H5'}</div>
         </div>
         <div className="setting-row">
           <div>联系邮箱</div>

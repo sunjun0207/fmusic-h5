@@ -35,6 +35,9 @@ import android.widget.RemoteViews;
 import androidx.core.app.NotificationCompat;
 import androidx.media.app.NotificationCompat.DecoratedMediaCustomViewStyle;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -158,6 +161,12 @@ public class PlaybackService extends Service {
     private int lyricToken;
     private int lyricIndex = -1;
     private String songId = "";
+    private String playingId = "";
+    private double heldAt;
+    private double resumeAt;
+    private boolean explicitStop;
+    private boolean restored;
+    private int snapshotTicks;
     private final ArrayList<Line> lyricLines = new ArrayList<>();
     private String lastControl = "";
     private long lastControlAt;
@@ -325,7 +334,11 @@ public class PlaybackService extends Service {
         if (!pendingPlay.isEmpty()) {
             String url = pendingPlay;
             pendingPlay = "";
+            restored = true;
             play(url);
+        } else if (!restored) {
+            restored = true;
+            restoreSnapshot();
         }
         if (pendingNext != null) {
             nextTrack = pendingNext;
@@ -340,9 +353,13 @@ public class PlaybackService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (action != null && handleAction(action)) return START_NOT_STICKY;
+        if (action != null && handleAction(action)) return START_STICKY;
+        if (player == null && currentUrl.isEmpty() && !restored) {
+            restored = true;
+            restoreSnapshot();
+        }
         if (!foreground) showForeground();
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     @Override
@@ -352,13 +369,14 @@ public class PlaybackService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        closeFromNotification();
+        writeSnapshot();
     }
 
     @Override
     public void onDestroy() {
         handler.removeCallbacks(keepAlive);
         handler.removeCallbacks(continuePlay);
+        if (!explicitStop) writeSnapshot();
         dropWake();
         stopPlayback();
         if (session != null) {
@@ -382,16 +400,24 @@ public class PlaybackService extends Service {
             emit("error", 0, 0, "播放地址无效");
             return;
         }
-        if (url.equals(currentUrl) && player != null && !completed) {
+        boolean sameSong = !playingId.isEmpty() && playingId.equals(songId);
+        if (sameSong && player != null && !completed && (url.equals(currentUrl) || currentUrlFresh())) {
             if (!safePlaying()) resume();
             else emit("playing", position(), duration(), "");
             return;
         }
-        nextTrack = null;
-        prevTrack = null;
-        cycle.clear();
-        cycleIndex = 0;
-        cycleLoop = false;
+        double keep = 0;
+        if (sameSong) {
+            double now = position();
+            keep = now > 1 ? now : heldAt;
+        } else {
+            nextTrack = null;
+            prevTrack = null;
+            cycle.clear();
+            cycleIndex = 0;
+            cycleLoop = false;
+            heldAt = 0;
+        }
         errorSkips = 0;
         handoffs = 0;
         completed = false;
@@ -400,6 +426,7 @@ public class PlaybackService extends Service {
         if (session != null) session.setActive(true);
         currentUrl = url;
         currentFetchedAt = System.currentTimeMillis();
+        resumeAt = keep;
         open(url);
     }
 
@@ -579,6 +606,8 @@ public class PlaybackService extends Service {
     }
 
     void pause() {
+        double now = position();
+        if (now > 0.5) heldAt = now;
         userPaused = true;
         pausedByFocus = false;
         wantPlaying = false;
@@ -586,6 +615,7 @@ public class PlaybackService extends Service {
         handler.removeCallbacks(continuePlay);
         pausePlayer();
         dropWake();
+        writeSnapshot();
     }
 
     void yieldForVideo() {
@@ -636,6 +666,12 @@ public class PlaybackService extends Service {
         try {
             player.setVolume(value, value);
         } catch (IllegalStateException ignored) {}
+    }
+
+    void stopFromUser() {
+        explicitStop = true;
+        clearSnapshot();
+        stopPlayback();
     }
 
     void stopPlayback() {
@@ -736,6 +772,8 @@ public class PlaybackService extends Service {
     private void closeFromNotification() {
         if (closing) return;
         closing = true;
+        explicitStop = true;
+        clearSnapshot();
         stopPlayback();
         emit("command", 0, 0, "close");
         stopSelf();
@@ -754,6 +792,10 @@ public class PlaybackService extends Service {
             pause();
             return;
         }
+        userPaused = false;
+        pausedByFocus = false;
+        wantPlaying = true;
+        allowResume = true;
         if (player != null && prepared && !completed && currentUrlFresh()) {
             resume();
             return;
@@ -766,7 +808,15 @@ public class PlaybackService extends Service {
                 startQueued(track);
                 return;
             }
+            if (track != null && !track.id.isEmpty()) {
+                scheduleRefresh(true);
+                return;
+            }
             emit("command", 0, 0, "next");
+            return;
+        }
+        if (!songId.isEmpty() || allowed(currentUrl)) {
+            resumeCurrent();
             return;
         }
         emit("command", 0, 0, "continue");
@@ -966,7 +1016,12 @@ public class PlaybackService extends Service {
     }
 
     private void scheduleRefresh(boolean playWhenDone) {
-        if (holdingVideo || userPaused) return;
+        if (holdingVideo) return;
+        if (userPaused && !playWhenDone) return;
+        if (playWhenDone) {
+            userPaused = false;
+            wantPlaying = true;
+        }
         long now = SystemClock.elapsedRealtime();
         if (!playWhenDone && (refreshPlaying || now - refreshAt < 20000)) return;
         ArrayList<Track> batch = new ArrayList<>();
@@ -1165,6 +1220,10 @@ public class PlaybackService extends Service {
     };
 
     private void skip(boolean toNext) {
+        userPaused = false;
+        pausedByFocus = false;
+        wantPlaying = true;
+        allowResume = true;
         if (toNext) {
             if (repeatOne) {
                 replayCurrent();
@@ -1172,6 +1231,10 @@ public class PlaybackService extends Service {
             }
             Track track = peekUpcoming();
             if (track == null || !allowed(track.url)) {
+                if (track != null && !track.id.isEmpty()) {
+                    scheduleRefresh(true);
+                    return;
+                }
                 holdWake();
                 emit("command", 0, 0, "next");
                 return;
@@ -1186,6 +1249,10 @@ public class PlaybackService extends Service {
             return;
         }
         Track track = prevTrack;
+        if (track != null && !track.id.isEmpty() && (!fresh(track) || !allowed(track.url))) {
+            playFetched(track);
+            return;
+        }
         if (track == null || !fresh(track) || !allowed(track.url) || track.url.equals(currentUrl)) {
             holdWake();
             emit("command", 0, 0, "prev");
@@ -1215,11 +1282,14 @@ public class PlaybackService extends Service {
         currentFetchedAt = track.fetchedAt;
         if (!track.id.isEmpty()) setSong(track.id);
         else dropLyrics(true);
+        resumeAt = 0;
+        heldAt = 0;
         open(track.url);
         emit("advanced", 0, 0, track.url + "\n" + track.id);
     }
 
     private void open(String url) {
+        playingId = songId;
         releasePlayer();
         prepared = false;
         requestFocus();
@@ -1242,8 +1312,16 @@ public class PlaybackService extends Service {
             continueTries = 0;
             wantPlaying = true;
             armTransition();
+            double startedAt = 0;
+            if (resumeAt > 1) {
+                startedAt = resumeAt;
+                try {
+                    ready.seekTo((int) (resumeAt * 1000));
+                } catch (IllegalStateException ignored) {}
+                resumeAt = 0;
+            }
             if (holdingVideo || userPaused) {
-                emit("paused", 0, 0, "");
+                emit("paused", startedAt, 0, "");
                 return;
             }
             if (requestFocus() != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -1259,7 +1337,10 @@ public class PlaybackService extends Service {
             ready.start();
             completed = false;
             playingAudio = true;
-            emit("playing", 0, duration(), "");
+            double at = position();
+            if (at < 0.5 && startedAt > 0) at = startedAt;
+            if (at > 0.5) heldAt = at;
+            emit("playing", at, duration(), "");
             watch();
             showForeground();
         });
@@ -1327,7 +1408,14 @@ public class PlaybackService extends Service {
         @Override
         public void run() {
             if (player == null || completed || !safePlaying()) return;
-            emit("time", position(), duration(), "");
+            double now = position();
+            if (now > 0.5) heldAt = now;
+            snapshotTicks += 1;
+            if (snapshotTicks >= 10) {
+                snapshotTicks = 0;
+                writeSnapshot();
+            }
+            emit("time", now > 0 ? now : heldAt, duration(), "");
             maybeReprime();
             if (lyricOn) {
                 int next = lyricIndexAt(position());
@@ -1482,7 +1570,7 @@ public class PlaybackService extends Service {
             .setShowWhen(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setColor(0xFF1AA6A0)
+            .setColor(0xFFA56A2C)
             .setCustomContentView(player)
             .setCustomBigContentView(player)
             .addAction(new NotificationCompat.Action(android.R.drawable.ic_media_previous, "上一首", actionIntent(ACTION_PREV, 1)))
@@ -1653,6 +1741,232 @@ public class PlaybackService extends Service {
     private void emit(String type, double position, double duration, String extra) {
         Sink current = sink;
         if (current != null) current.onAudio(type, position, duration, extra == null ? "" : extra);
+    }
+
+    String currentSongId() {
+        return songId == null ? "" : songId;
+    }
+
+    double positionSeconds() {
+        double now = position();
+        return now > 0.3 ? now : heldAt;
+    }
+
+    String playbackState() {
+        try {
+            JSONObject saved = new JSONObject();
+            saved.put("id", songId == null ? "" : songId);
+            saved.put("title", title == null ? "" : title);
+            saved.put("artist", artist == null ? "" : artist);
+            saved.put("cover", coverUrl == null ? "" : coverUrl);
+            saved.put("position", positionSeconds());
+            saved.put("playing", safePlaying());
+            return saved.toString();
+        } catch (Exception error) {
+            return "";
+        }
+    }
+
+    private void resumeCurrent() {
+        userPaused = false;
+        pausedByFocus = false;
+        wantPlaying = true;
+        allowResume = true;
+        double at = heldAt > 0.5 ? heldAt : position();
+        if (player != null && prepared && !completed && currentUrlFresh()) {
+            resume();
+            return;
+        }
+        resumeAt = at;
+        if (!songId.isEmpty()) {
+            holdWake();
+            final String rid = songId;
+            final String rate = bitrate;
+            new Thread(() -> {
+                String url = fetchPlayUrl(rid, rate);
+                handler.post(() -> {
+                    if (userPaused || holdingVideo || !rid.equals(songId)) return;
+                    if (!allowed(url)) {
+                        emit("command", 0, 0, "continue");
+                        return;
+                    }
+                    currentUrl = url;
+                    currentFetchedAt = System.currentTimeMillis();
+                    completed = false;
+                    open(url);
+                });
+            }, "fmusic-url").start();
+            return;
+        }
+        if (allowed(currentUrl)) {
+            completed = false;
+            open(currentUrl);
+            return;
+        }
+        emit("command", 0, 0, "continue");
+    }
+
+    private void playFetched(Track track) {
+        if (track == null || track.id.isEmpty()) {
+            emit("command", 0, 0, "continue");
+            return;
+        }
+        holdWake();
+        userPaused = false;
+        wantPlaying = true;
+        final String rate = bitrate;
+        new Thread(() -> {
+            String url = fetchPlayUrl(track.id, rate);
+            Track freshTrack = allowed(url)
+                ? trackOf(url, track.title, track.artist, track.cover, track.id, System.currentTimeMillis())
+                : null;
+            handler.post(() -> {
+                if (holdingVideo) return;
+                if (freshTrack == null) {
+                    emit("command", 0, 0, "continue");
+                    return;
+                }
+                resumeAt = 0;
+                heldAt = 0;
+                startQueued(freshTrack);
+            });
+        }, "fmusic-url").start();
+    }
+
+    private File snapshotFile() {
+        return new File(getFilesDir(), "playback-state.json");
+    }
+
+    private void clearSnapshot() {
+        File file = snapshotFile();
+        if (file.isFile()) file.delete();
+    }
+
+    private void writeSnapshot() {
+        if (explicitStop) return;
+        if ((songId == null || songId.isEmpty()) && (currentUrl == null || currentUrl.isEmpty())) return;
+        FileOutputStream out = null;
+        try {
+            JSONObject saved = new JSONObject();
+            saved.put("id", songId == null ? "" : songId);
+            saved.put("url", currentUrl == null ? "" : currentUrl);
+            saved.put("title", title == null ? "" : title);
+            saved.put("artist", artist == null ? "" : artist);
+            saved.put("cover", coverUrl == null ? "" : coverUrl);
+            saved.put("br", bitrate == null ? "" : bitrate);
+            saved.put("fetchedAt", currentFetchedAt);
+            double at = position();
+            if (at < 0.5) at = heldAt;
+            saved.put("position", at);
+            saved.put("playing", wantPlaying && !userPaused && !holdingVideo);
+            saved.put("paused", userPaused);
+            saved.put("repeatOne", repeatOne);
+            saved.put("loop", cycleLoop);
+            JSONArray queue = new JSONArray();
+            for (Track track : cycle) {
+                if (track == null || track.id.isEmpty()) continue;
+                JSONObject item = new JSONObject();
+                item.put("id", track.id);
+                item.put("url", track.url);
+                item.put("title", track.title);
+                item.put("artist", track.artist);
+                item.put("cover", track.cover);
+                item.put("fetchedAt", track.fetchedAt);
+                queue.put(item);
+            }
+            saved.put("queue", queue);
+            out = new FileOutputStream(snapshotFile());
+            out.write(saved.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void restoreSnapshot() {
+        File file = snapshotFile();
+        if (!file.isFile() || file.length() <= 0 || file.length() > 200000) return;
+        FileInputStream in = null;
+        try {
+            byte[] bytes = new byte[(int) file.length()];
+            in = new FileInputStream(file);
+            int offset = 0;
+            while (offset < bytes.length) {
+                int n = in.read(bytes, offset, bytes.length - offset);
+                if (n < 0) break;
+                offset += n;
+            }
+            if (offset <= 0) return;
+            JSONObject saved = new JSONObject(new String(bytes, 0, offset, StandardCharsets.UTF_8));
+            songId = saved.optString("id", "");
+            playingId = songId;
+            currentUrl = saved.optString("url", "");
+            title = saved.optString("title", title == null ? "" : title);
+            artist = saved.optString("artist", artist == null ? "" : artist);
+            String cover = saved.optString("cover", "");
+            if (!cover.isEmpty()) {
+                coverUrl = cover;
+                loadCover(cover);
+            }
+            String rate = saved.optString("br", "");
+            if (!rate.isEmpty()) bitrate = rate;
+            currentFetchedAt = saved.optLong("fetchedAt", 0);
+            heldAt = saved.optDouble("position", 0);
+            repeatOne = saved.optBoolean("repeatOne", false);
+            cycleLoop = saved.optBoolean("loop", false);
+            cycle.clear();
+            JSONArray queue = saved.optJSONArray("queue");
+            if (queue != null) {
+                for (int i = 0; i < queue.length(); i++) {
+                    JSONObject item = queue.optJSONObject(i);
+                    if (item == null || item.optString("id").isEmpty()) continue;
+                    Track track = trackOf(
+                        item.optString("url"),
+                        item.optString("title"),
+                        item.optString("artist"),
+                        item.optString("cover"),
+                        item.optString("id"),
+                        item.optLong("fetchedAt")
+                    );
+                    if (track == null) {
+                        track = new Track(
+                            "https://www.kuwo.cn/",
+                            item.optString("title"),
+                            item.optString("artist"),
+                            item.optString("cover"),
+                            item.optString("id"),
+                            1
+                        );
+                    }
+                    cycle.add(track);
+                }
+            }
+            boolean playing = saved.optBoolean("playing", false);
+            boolean paused = saved.optBoolean("paused", false);
+            showForeground();
+            if (playing && !paused && (!songId.isEmpty() || allowed(currentUrl))) {
+                userPaused = false;
+                wantPlaying = true;
+                resumeAt = heldAt;
+                if (allowed(currentUrl) && currentUrlFresh()) open(currentUrl);
+                else if (!songId.isEmpty()) resumeCurrent();
+            } else if (!songId.isEmpty() || allowed(currentUrl)) {
+                userPaused = true;
+                wantPlaying = false;
+                showForeground();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {}
+            }
+        }
     }
 
     static boolean allowed(String url) {

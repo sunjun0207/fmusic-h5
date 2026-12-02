@@ -176,7 +176,7 @@ export const STORY = {
 }
 
 export const TEXT = {
-  searchPlaceholder: '搜一首歌，遇见好心情',
+  searchPlaceholder: '搜歌名，或一句歌词',
   play: '播放这首歌',
   playAll: '播放全部',
   favorite: '收进我的音乐宇宙',

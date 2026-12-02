@@ -28,7 +28,8 @@ import { coverUrl, getAvailableMvQualities, getLyric, getMvUrl, getPlayMeta, get
 import { AppContext, type AppActions, type SongMenuExtra } from './lib/appContext'
 import { friendlyError, PICKS, TEXT } from './lib/brand'
 import { applyMediaLevel, getLevels, LEVELS_EVENT } from './lib/levels'
-import { createSongPlayer, currentNativeUrl, hasNativeAudio, noteNativeFavorite, noteNativeLyrics, noteNativeSong, noteNativeTrack, prepareNativeNext, prepareNativePrev, prepareRepeatOne, prepareUpcoming, yieldNativeAudio, type NativeTrackInfo } from './lib/nativeAudio'
+import { createSongPlayer, currentNativeUrl, hasNativeAudio, nativePlaybackState, nativePosition, nativeSongId, noteNativeFavorite, noteNativeLyrics, noteNativeSong, noteNativeTrack, prepareNativeNext, prepareNativePrev, prepareRepeatOne, prepareUpcoming, yieldNativeAudio, type NativeTrackInfo } from './lib/nativeAudio'
+import { isNativeApp } from './lib/source'
 import { nextPlayMode, planUpcoming, resolveAdvance } from './lib/playback'
 import { bestMvQuality } from './lib/quality'
 import { clearSharedLink, readSharedLink, shareTarget, type ShareTarget } from './lib/share'
@@ -938,6 +939,12 @@ export default function App() {
       }
       const audio = audioRef.current
       const song = currentRef.current
+      const nativeId = nativeSongId()
+      const sameLive = !!song && !!nativeId && song.id.replace(/^MUSIC_/i, '') === nativeId && nativePosition() > 0.5
+      if (sameLive) {
+        void primeNativeQueue()
+        return
+      }
       if (song && audio && (audio.paused || audio.ended) && Date.now() - loadedAtRef.current >= PLAY_URL_TTL) {
         loadedIdRef.current = ''
         void ensurePlay(song)
@@ -948,6 +955,30 @@ export default function App() {
     document.addEventListener('visibilitychange', syncVisible)
     return () => document.removeEventListener('visibilitychange', syncVisible)
   }, [primeNativeQueue, ensurePlay])
+
+  useEffect(() => {
+    if (!hasNativeAudio() || currentRef.current) return
+    const state = nativePlaybackState()
+    if (!state) return
+    const item: MusicItem = {
+      id: state.id,
+      title: state.title || '正在播放',
+      artist: state.artist,
+      album: '',
+      duration: 0,
+      image: state.cover || undefined,
+    }
+    currentRef.current = item
+    loadedIdRef.current = item.id
+    loadedAtRef.current = Date.now()
+    const player = audioRef.current as (HTMLAudioElement & { adoptNative?: (playing: boolean, seconds: number) => void }) | null
+    player?.adoptNative?.(state.playing, state.position)
+    setCurrent(item)
+    setCurrentTime(state.position)
+    setPlaying(state.playing)
+    noteNativeSong(item.id)
+    noteNativeTrack(item.title, item.artist, state.cover, isFavorite(item.id))
+  }, [])
 
   useEffect(() => {
     if (!hasNativeAudio()) return
@@ -1280,6 +1311,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (isNativeApp()) return
     if (depth > pushedRef.current) {
       for (let level = pushedRef.current + 1; level <= depth; level += 1) {
         history.pushState({ depth: level } satisfies HistoryMark, '')
@@ -1321,6 +1353,28 @@ export default function App() {
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
+  }, [closeMv, popLevel])
+
+  useEffect(() => {
+    const host = window as Window & { __fmusicBack?: () => boolean }
+    const back = () => {
+      if (mvActiveRef.current) {
+        closeMv()
+        return true
+      }
+      if (overlayRef.current) {
+        setQueueOpen(false)
+        setMenu(null)
+        setPicker(null)
+        setCreating(null)
+        return true
+      }
+      return popLevel()
+    }
+    host.__fmusicBack = back
+    return () => {
+      if (host.__fmusicBack === back) delete host.__fmusicBack
+    }
   }, [closeMv, popLevel])
 
   useEffect(() => {

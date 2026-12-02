@@ -133,8 +133,26 @@ public class FMusicAudio {
     public void stop() {
         activity.runOnUiThread(() -> {
             PlaybackService service = PlaybackService.get();
-            if (service != null) service.stopPlayback();
+            if (service != null) service.stopFromUser();
         });
+    }
+
+    @JavascriptInterface
+    public String songId() {
+        PlaybackService service = PlaybackService.get();
+        return service == null ? "" : service.currentSongId();
+    }
+
+    @JavascriptInterface
+    public double position() {
+        PlaybackService service = PlaybackService.get();
+        return service == null ? 0 : service.positionSeconds();
+    }
+
+    @JavascriptInterface
+    public String playbackState() {
+        PlaybackService service = PlaybackService.get();
+        return service == null ? "" : service.playbackState();
     }
 
     private void emit(String type, double position, double duration, String extra) {

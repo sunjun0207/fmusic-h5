@@ -15,6 +15,8 @@ type Props = {
   trend?: Trend
   showCover?: boolean
   onMore?: (item: MusicItem) => void
+  /** 搜索词。歌名和歌词里命中的部分用暖色标出。 */
+  mark?: string
 }
 
 function TrendMark({ trend }: { trend: Trend }) {
@@ -28,7 +30,38 @@ function TrendMark({ trend }: { trend: Trend }) {
   )
 }
 
-export function SongRow({ item, onClick, onPlayMv, index = 0, active = false, rank, trend, showCover = false, onMore }: Props) {
+export function Marked({ text, query }: { text: string; query: string }) {
+  const needle = query.trim()
+  if (!needle) return <>{text}</>
+  const lower = text.toLowerCase()
+  const target = needle.toLowerCase()
+  const parts: { hit: boolean; text: string }[] = []
+  let cursor = 0
+  let index = lower.indexOf(target, cursor)
+  if (index < 0) return <>{text}</>
+  while (index >= 0) {
+    if (index > cursor) parts.push({ hit: false, text: text.slice(cursor, index) })
+    parts.push({ hit: true, text: text.slice(index, index + needle.length) })
+    cursor = index + needle.length
+    index = lower.indexOf(target, cursor)
+  }
+  if (cursor < text.length) parts.push({ hit: false, text: text.slice(cursor) })
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.hit ? (
+          <mark key={i} className="eye-mark">
+            {part.text}
+          </mark>
+        ) : (
+          <span key={i}>{part.text}</span>
+        ),
+      )}
+    </>
+  )
+}
+
+export function SongRow({ item, onClick, onPlayMv, index = 0, active = false, rank, trend, showCover = false, onMore, mark = '' }: Props) {
   const dur = formatDuration(item.duration)
   return (
     <div
@@ -61,12 +94,19 @@ export function SongRow({ item, onClick, onPlayMv, index = 0, active = false, ra
               <i />
             </span>
           ) : null}
-          <span className="song-name">{item.title}</span>
+          <span className="song-name">
+            <Marked text={item.title} query={mark} />
+          </span>
         </div>
         {item.artist ? (
           <div className="song-sub">
             {item.artist}
             {item.album ? ` · ${item.album}` : ''}
+          </div>
+        ) : null}
+        {item.lrc && item.lrc !== item.title ? (
+          <div className="song-sub is-lyric">
+            <Marked text={item.lrc} query={mark} />
           </div>
         ) : null}
       </div>

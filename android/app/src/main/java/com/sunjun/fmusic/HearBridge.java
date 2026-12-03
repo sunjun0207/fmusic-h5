@@ -2,13 +2,14 @@ package com.sunjun.fmusic;
 
 import android.content.Context;
 import android.net.Uri;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.LinearLayout;
+import android.widget.FrameLayout;
 import java.io.InputStream;
 import org.json.JSONObject;
 
@@ -29,6 +30,7 @@ class HearBridge {
     private final Object gate = new Object();
     private WebView webView;
     private boolean ready;
+    private String initError;
     private int waitingJob;
     private String waiting;
 
@@ -37,7 +39,7 @@ class HearBridge {
         this.listener = listener;
     }
 
-    void attach(LinearLayout parent) {
+    void attach(FrameLayout parent) {
         if (webView != null) return;
         webView = new WebView(context);
         WebSettings settings = webView.getSettings();
@@ -52,7 +54,9 @@ class HearBridge {
         });
         webView.addJavascriptInterface(this, "FMusicHear");
         webView.setAlpha(0f);
-        parent.addView(webView, new LinearLayout.LayoutParams(1, 1));
+        webView.setImportantForAccessibility(WebView.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        webView.setFocusable(false);
+        parent.addView(webView, 0, new FrameLayout.LayoutParams(1, 1));
         webView.onResume();
         webView.resumeTimers();
         webView.loadUrl(PAGE);
@@ -60,6 +64,10 @@ class HearBridge {
 
     void fingerprint(int job, String pcmBase64) {
         synchronized (gate) {
+            if (initError != null) {
+                listener.onError(job, initError);
+                return;
+            }
             if (!ready || webView == null) {
                 waitingJob = job;
                 waiting = pcmBase64;
@@ -81,14 +89,21 @@ class HearBridge {
         });
     }
 
+    boolean initFailed() {
+        synchronized (gate) { return initError != null; }
+    }
+
     void destroy() {
-        ready = false;
-        waiting = null;
+        synchronized (gate) {
+            ready = false;
+            waiting = null;
+        }
         if (webView == null) return;
         WebView view = webView;
         webView = null;
         view.removeJavascriptInterface("FMusicHear");
         view.stopLoading();
+        if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
         view.destroy();
     }
 
@@ -113,6 +128,14 @@ class HearBridge {
 
     @JavascriptInterface
     public void onError(int job, String message) {
+        if (job == 0) {
+            synchronized (gate) {
+                initError = message == null ? "" : message;
+                job = waitingJob;
+                waiting = null;
+            }
+            if (job == 0) return;
+        }
         listener.onError(job, message == null ? "" : message);
     }
 

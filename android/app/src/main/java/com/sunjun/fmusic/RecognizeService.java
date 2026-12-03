@@ -31,14 +31,18 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Base64;
+import android.util.Log;
 import android.util.TypedValue;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -84,8 +88,9 @@ public class RecognizeService extends Service {
 
     private WindowManager windows;
     private LinearLayout column;
-    private View overlay;
+    private FrameLayout overlay;
     private WindowManager.LayoutParams params;
+    private WindowManager.LayoutParams panelParams;
     private LinearLayout card;
     private TextView cardTitle;
     private TextView cardSub;
@@ -105,12 +110,15 @@ public class RecognizeService extends Service {
     private boolean hasResult;
     private int ballScreenX = Integer.MIN_VALUE;
     private int ballScreenY = Integer.MIN_VALUE;
-    private boolean ballAtStart;
     private Heard listeningFrom;
     private String noticeText = "点悬浮球，选出听法后再听几秒";
-    private volatile int activeJob;
+    private volatile int activeJob = (int) SystemClock.elapsedRealtime();
     private volatile boolean lastQuiet;
     private boolean listening;
+    private boolean playbackHeld;
+    private boolean micRecoveryTried;
+    private int waitingMicJob = -1;
+    private Runnable watchdog;
     private boolean micForeground;
     private boolean systemSource;
     private boolean modesOpen;
@@ -213,6 +221,23 @@ public class RecognizeService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
+        if (AmbientMicActivity.ACTION_READY.equals(action)) {
+            int job = intent.getIntExtra(AmbientMicActivity.JOB, -1);
+            ResultReceiver ack = intent.getParcelableExtra(AmbientMicActivity.ACK);
+            try {
+                if (isActive(job) && !systemSource && waitingMicJob == job) {
+                    waitingMicJob = -1;
+                    if (!micGranted(this)) micFailed(job, true);
+                    else if (promoteMicrophone()) startSampling(job, false);
+                    else micFailed(job, false);
+                } else if (overlay == null) {
+                    stopSelf(startId);
+                }
+            } finally {
+                if (ack != null) ack.send(0, null);
+            }
+            return isEnabled(this) ? START_STICKY : START_NOT_STICKY;
+        }
         systemSource = "system".equals(prefs(this).getString(KEY_SOURCE, "mic"));
         if (ACTION_STOP.equals(action)) {
             setEnabled(this, false);
@@ -249,12 +274,13 @@ public class RecognizeService extends Service {
             showForeground(false);
             showBall();
             if (card != null) card.setVisibility(View.GONE);
+            placeAroundBall();
             Toast.makeText(getApplicationContext(), "未允许录制，可改听环境声音", Toast.LENGTH_SHORT).show();
             publishNotice("未允许录制系统声音");
             return START_STICKY;
         }
         boolean identify = ACTION_IDENTIFY.equals(action);
-        showForeground(false);
+        showForeground(micForeground && listening);
         if (!isEnabled(this) || !ready(this)) {
             stopSelf();
             return START_NOT_STICKY;
@@ -272,7 +298,7 @@ public class RecognizeService extends Service {
         if (hear != null) hear.destroy();
         hear = null;
         releaseProjection();
-        PlaybackService.releaseRecognizeHold();
+        releasePlaybackHold();
         removeOverlay();
         super.onDestroy();
     }
@@ -296,6 +322,7 @@ public class RecognizeService extends Service {
                 else startForeground(NOTICE_ID, notice);
                 return;
             } catch (Exception error) {
+                Log.w("FMusicRecognize", "Foreground service type unavailable (mic=" + withMic + ")", error);
                 micForeground = false;
                 projectionType = false;
                 if (Build.VERSION.SDK_INT >= 34) startForeground(NOTICE_ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -349,20 +376,29 @@ public class RecognizeService extends Service {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         );
-        params.gravity = Gravity.TOP | Gravity.START;
+        params.width = params.height = ballSize();
+        params.gravity = Gravity.TOP | Gravity.LEFT;
+        panelParams = new WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT);
+        panelParams.gravity = params.gravity;
         int width = screenWidth();
         if (prefs(this).contains(KEY_X)) {
             params.x = prefs(this).getInt(KEY_X, 0);
             params.y = prefs(this).getInt(KEY_Y, dp(180));
         } else {
-            params.x = Math.max(0, width - dp(84));
+            params.x = Math.max(0, width - dp(62));
             params.y = dp(180);
         }
-        ballScreenX = params.x;
-        ballScreenY = params.y;
+        // Also recover coordinates persisted by older builds outside the current display.
+        ballScreenX = params.x = Math.max(edgePeek() - ballSize(), Math.min(width - edgePeek(), params.x));
+        ballScreenY = params.y = Math.max(dp(8), Math.min(screenHeight() - ballSize() - dp(8), params.y));
         loadResult();
 
         column = new LinearLayout(this);
@@ -407,10 +443,8 @@ public class RecognizeService extends Service {
         cardSub.setLayoutParams(subParams);
         card.addView(cardSub);
         againButton = actionButton("重新识别", "#7A4C1C", "#E2B56A");
-        againButton.setOnClickListener(view -> {
-            if (listening) cancelListen();
-            else identify(false);
-        });
+        againButton.setClickable(true);
+        againButton.setOnClickListener(view -> onAgain());
         card.addView(againButton);
         playButton = actionButton("用碎冰音乐播放", "#F6F0E4", "#7A4C1C");
         playButton.setOnClickListener(view -> openSong());
@@ -446,7 +480,7 @@ public class RecognizeService extends Service {
         ball.setText("听歌\n识曲");
         ball.setGravity(Gravity.CENTER);
         ball.setTextColor(Color.WHITE);
-        ball.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        ball.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         ball.setTypeface(Typeface.DEFAULT_BOLD);
         ball.setIncludeFontPadding(false);
         ball.setLineSpacing(dp(1), 1f);
@@ -454,13 +488,12 @@ public class RecognizeService extends Service {
         circle.setShape(GradientDrawable.OVAL);
         circle.setColor(Color.parseColor("#A56A2C"));
         ball.setBackground(circle);
-        int size = dp(72);
-        ball.setLayoutParams(new LinearLayout.LayoutParams(size, size));
+        int size = ballSize();
+        ball.setLayoutParams(new FrameLayout.LayoutParams(size, size));
         if (Build.VERSION.SDK_INT >= 21) ball.setElevation(dp(6));
         ball.setOnTouchListener(new BallTouch());
-        column.addView(ball);
-
-        overlay = column;
+        overlay = new FrameLayout(this);
+        overlay.addView(ball);
         try {
             windows.addView(overlay, params);
         } catch (Exception error) {
@@ -469,6 +502,14 @@ public class RecognizeService extends Service {
             setEnabled(this, false);
             stopSelf();
         }
+    }
+
+    private void onAgain() {
+        if (listening) {
+            cancelListen();
+            return;
+        }
+        identify(false);
     }
 
     private void paintAgain() {
@@ -492,7 +533,7 @@ public class RecognizeService extends Service {
         if (!listening) return;
         activeJob++;
         listening = false;
-        PlaybackService.releaseRecognizeHold();
+        releasePlaybackHold();
         publishNotice("点悬浮球，选出听法后再听几秒");
         showForeground(false);
         showCard("已取消", "可以再点重新识别", false);
@@ -502,19 +543,13 @@ public class RecognizeService extends Service {
         if (listening) {
             activeJob++;
             listening = false;
-            PlaybackService.releaseRecognizeHold();
+            releasePlaybackHold();
             publishNotice("点悬浮球，选出听法后再听几秒");
             showForeground(false);
         }
         handler.removeCallbacks(hideCard);
-        captureBall();
         if (card != null) card.setVisibility(View.GONE);
         placeAroundBall();
-        if (windows != null && overlay != null && params != null) {
-            try {
-                windows.updateViewLayout(overlay, params);
-            } catch (Exception ignored) {}
-        }
     }
 
     private TextView actionButton(String text, String textColor, String fill) {
@@ -544,6 +579,9 @@ public class RecognizeService extends Service {
     }
 
     private void removeOverlay() {
+        if (column != null && column.getParent() != null && windows != null) {
+            windows.removeViewImmediate(column);
+        }
         if (overlay != null && windows != null) {
             try {
                 windows.removeView(overlay);
@@ -559,12 +597,14 @@ public class RecognizeService extends Service {
 
     private void identify(boolean fromNotification) {
         if (card == null) return;
-        if (listening && fromNotification) {
-            Toast.makeText(getApplicationContext(), "正在听，请稍等几秒", Toast.LENGTH_SHORT).show();
+        if (listening) {
+            if (fromNotification) Toast.makeText(getApplicationContext(), "正在听，请稍等几秒", Toast.LENGTH_SHORT).show();
             return;
         }
         final boolean system = systemSource;
         if (system && (Build.VERSION.SDK_INT < 29 || projection == null)) {
+            listening = false;
+            paintAgain();
             pendingListen = Build.VERSION.SDK_INT >= 29;
             if (pendingListen) askCapture();
             else {
@@ -575,36 +615,89 @@ public class RecognizeService extends Service {
         }
         final int job = ++activeJob;
         listening = true;
+        micRecoveryTried = false;
+        listeningFrom = null;
         foundTitle = "";
         foundArtist = "";
         lastQuiet = false;
         handler.removeCallbacks(hideCard);
-        String lead = system ? "正在听系统声音" : "正在听环境声音";
-        publishNotice(lead);
-        if (fromNotification) Toast.makeText(getApplicationContext(), lead, Toast.LENGTH_SHORT).show();
-        Heard heard = scan();
-        listeningFrom = heard;
-        String preview = system
-            ? "正在听系统里正在放的声音"
-            : (heard == null || !songLike(heard.title) ? "请把手机外放，听几秒" : "听到 " + heard.title);
-        showCard("正在听…", preview, false);
-        handler.postDelayed(() -> {
-            if (activeJob == job && listening && foundTitle.isEmpty()) finishJob(job, scan(), null, false);
-        }, 20000);
-        if (system) {
-            showForeground(false);
-        } else if (!micGranted(this)) {
-            finishJob(job, heard, null, false);
-            return;
-        } else {
-            showForeground(true);
+        showListeningCard(system);
+        noticeText = system ? "正在听系统声音" : "正在听环境声音";
+        // The retry/cancel controls must be laid out and drawn before WebView/recorder startup.
+        Choreographer.getInstance().postFrameCallback(frameTime -> handler.post(() -> {
+            if (!isActive(job)) return;
+            if (!system && (!micGranted(this) || !promoteMicrophone())) recoverMicrophone(job);
+            else startSampling(job, system);
+        }));
+    }
+
+    private boolean isActive(int job) { return listening && activeJob == job; }
+
+    private void armWatchdog(int job, long delay, Runnable onTimeout) {
+        if (watchdog != null) handler.removeCallbacks(watchdog);
+        watchdog = () -> { if (isActive(job)) onTimeout.run(); };
+        handler.postDelayed(watchdog, delay);
+    }
+
+    private void showListeningCard(boolean system) {
+        showCard("正在识别", system ? "正在听系统里正在放的声音" : "请把手机外放，听几秒", false);
+    }
+
+    private boolean promoteMicrophone() {
+        showForeground(true);
+        return micForeground;
+    }
+
+    private void recoverMicrophone(int job) {
+        if (!isActive(job)) return;
+        if (micRecoveryTried) { micFailed(job, !micGranted(this)); return; }
+        micRecoveryTried = true;
+        waitingMicJob = job;
+        try {
+            startActivity(new Intent(this, AmbientMicActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                .putExtra(AmbientMicActivity.JOB, job));
+            armWatchdog(job, 60000, () -> micFailed(job, !micGranted(this)));
+        } catch (RuntimeException error) {
+            Log.w("FMusicRecognize", "Cannot activate microphone from overlay", error);
+            micFailed(job, !micGranted(this));
+        }
+    }
+
+    private void micFailed(int job, boolean permissionMissing) {
+        if (!isActive(job)) return;
+        activeJob++;
+        listening = false;
+        releasePlaybackHold();
+        String title = permissionMissing ? "需要麦克风权限" : "麦克风未能录音";
+        noticeText = title;
+        showForeground(false);
+        showCard(title, permissionMissing ? "请在碎冰音乐的应用权限中允许麦克风，再点重新识别"
+            : "请检查系统麦克风开关及占用情况，再点重新识别", false);
+    }
+
+    private void releasePlaybackHold() {
+        if (!playbackHeld) return;
+        playbackHeld = false;
+        PlaybackService.releaseRecognizeHold();
+    }
+
+    private void startSampling(int job, boolean system) {
+        if (!isActive(job)) return;
+        if (system) showForeground(false);
+        armWatchdog(job, 20000, () -> finishJob(job, system ? scan() : null, null, false));
+        if (hear != null && hear.initFailed()) {
+            hear.destroy();
+            hear = null;
         }
         ensureHear();
         PlaybackService.holdForRecognize();
-        new Thread(() -> hearJob(job, heard, system), "fmusic-hear").start();
+        playbackHeld = true;
+        new Thread(() -> hearJob(job, system), "fmusic-hear").start();
     }
 
-    private void hearJob(int job, Heard heard, boolean system) {
+    private void hearJob(int job, boolean system) {
+        Heard heard = system ? scan() : null;
         float[] samples = null;
         boolean micBlocked = false;
         synchronized (micLock) {
@@ -615,19 +708,20 @@ public class RecognizeService extends Service {
             } catch (SecurityException error) {
                 micBlocked = true;
             } catch (Exception error) {
+                Log.w("FMusicRecognize", "AudioRecord did not supply a recognition sample", error);
                 samples = null;
             }
         }
         float[] heardSamples = samples;
         boolean blocked = micBlocked;
         handler.post(() -> {
-            if (activeJob == job) {
-                showForeground(false);
-                PlaybackService.releaseRecognizeHold();
-            }
-            if (activeJob != job) return;
+            if (!isActive(job)) return;
+            listeningFrom = heard;
+            showForeground(false);
+            releasePlaybackHold();
             if (blocked || heardSamples == null) {
-                finishJob(job, heard, null, blocked);
+                if (!system) recoverMicrophone(job);
+                else finishJob(job, heard, null, blocked);
                 return;
             }
             if (hear == null) {
@@ -639,7 +733,7 @@ public class RecognizeService extends Service {
     }
 
     private void ensureHear() {
-        if (hear != null || column == null) return;
+        if (hear != null || overlay == null) return;
         hear = new HearBridge(this, new HearBridge.Listener() {
             @Override
             public void onReady() {
@@ -652,16 +746,18 @@ public class RecognizeService extends Service {
 
             @Override
             public void onError(int job, String message) {
-                handler.post(() -> finishJob(job == 0 ? activeJob : job, scan(), null, false));
+                handler.post(() -> {
+                    if (isActive(job)) finishJob(job, systemSource ? scan() : null, null, false);
+                });
             }
         });
-        hear.attach(column);
+        hear.attach(overlay);
     }
 
     private void matchFingerprint(int job, String fp) {
-        if (job != activeJob) return;
+        if (!isActive(job)) return;
         if (fp == null || fp.length() < 20) {
-            finishJob(job, scan(), null, false);
+            finishJob(job, systemSource ? scan() : null, null, false);
             return;
         }
         new Thread(() -> {
@@ -681,7 +777,7 @@ public class RecognizeService extends Service {
             handler.post(() -> {
                 if (activeJob != job) return;
                 if (!songLike(foundName)) {
-                    finishJob(job, scan(), null, false);
+                    finishJob(job, systemSource ? scan() : null, null, false);
                     return;
                 }
                 foundTitle = foundName;
@@ -929,8 +1025,9 @@ public class RecognizeService extends Service {
         int need = rate * LISTEN_SECONDS;
         short[] pcm = new short[need];
         int got = 0;
-        mic.startRecording();
         try {
+            mic.startRecording();
+            if (mic.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) return null;
             long deadline = SystemClock.elapsedRealtime() + 9000;
             while (got < need && activeJob == job && SystemClock.elapsedRealtime() < deadline) {
                 int count = mic.read(pcm, got, Math.min(need - got, buf));
@@ -984,8 +1081,10 @@ public class RecognizeService extends Service {
     }
 
     private void finishJob(int job, Heard heard, String matchedTitle, boolean micBlocked) {
-        if (job != activeJob) return;
+        if (!isActive(job)) return;
+        activeJob++; // A late match or watchdog must not finish the same attempt twice.
         listening = false;
+        releasePlaybackHold();
         showForeground(false);
         if (songLike(matchedTitle)) {
             String from = listeningFrom == null || listeningFrom.app.isEmpty() ? "" : " · 来自" + listeningFrom.app;
@@ -1002,12 +1101,6 @@ public class RecognizeService extends Service {
         if (systemSource && (lastQuiet || micBlocked)) {
             showCard("没有听到系统声音", "这个应用可能禁止了内录，可改听环境声音", false);
             publishNotice("没有听到系统声音，可改为环境声音再听");
-            return;
-        }
-        if (!systemSource && (!micGranted(this) || micBlocked)) {
-            showCard("没有听清", "请允许麦克风，并把手机外放", false);
-            publishNotice("请允许麦克风后，再点这里重新听");
-            askMic();
             return;
         }
         showCard("没有认出这首歌", systemSource ? "再点重新识别，或改听环境声音" : "把声音开大一点，再点重新识别", false);
@@ -1083,7 +1176,7 @@ public class RecognizeService extends Service {
         if (listening) {
             activeJob++;
             listening = false;
-            PlaybackService.releaseRecognizeHold();
+            releasePlaybackHold();
         }
         paintModes();
         if (!system) {
@@ -1156,20 +1249,14 @@ public class RecognizeService extends Service {
         view.setBackground(background);
     }
 
-    private void askMic() {
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.setAction(Intent.ACTION_MAIN);
-        intent.addCategory(Intent.CATEGORY_LAUNCHER);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        intent.putExtra(PlaybackService.EXTRA_COMMAND, "recognize-mic");
-        try {
-            startActivity(intent);
-        } catch (Exception ignored) {}
-    }
-
     private void showCard(String title, String sub, boolean canPlay) {
         if (card == null) return;
-        captureBall();
+        if (ballHidden()) {
+            int ball = ballSize();
+            int sw = screenWidth();
+            if (ballScreenX < 0) ballScreenX = dp(12);
+            if (ballScreenX + ball > sw) ballScreenX = Math.max(dp(12), sw - ball - dp(12));
+        }
         cardTitle.setText(title);
         cardSub.setText(sub);
         againButton.setVisibility(View.VISIBLE);
@@ -1230,7 +1317,6 @@ public class RecognizeService extends Service {
         @Override
         public void run() {
             if (listening || card == null) return;
-            captureBall();
             card.setVisibility(View.GONE);
             placeAroundBall();
         }
@@ -1372,43 +1458,39 @@ public class RecognizeService extends Service {
     }
 
     private int ballSize() {
-        return dp(72);
+        return dp(50);
     }
 
-    private void captureBall() {
-        if (params == null) return;
-        if (ballScreenX == Integer.MIN_VALUE) {
-            ballScreenX = params.x;
-            ballScreenY = params.y;
-        }
-        if (overlay == null || overlay.getWidth() <= 0 || overlay.getHeight() <= 0) return;
-        int extra = Math.max(0, overlay.getWidth() - ballSize());
-        ballScreenX = params.x + (ballAtStart ? 0 : extra);
-        ballScreenY = params.y + overlay.getHeight() - ballSize();
+    private int edgePeek() {
+        return dp(12);
     }
 
-    /** 卡片展开或收起时，窗口跟着变，悬浮球本身留在原地。 */
+    /** The ball owns a fixed-size window. Measure and position the separate panel before it is touchable. */
     private void placeAroundBall() {
-        if (overlay == null || params == null || column == null || ballScreenX == Integer.MIN_VALUE) return;
-        int sw = screenWidth();
-        int ball = ballSize();
-        int spaceRight = sw - (ballScreenX + ball);
-        int spaceLeft = ballScreenX;
-        ballAtStart = spaceRight >= spaceLeft;
-        column.setGravity((ballAtStart ? Gravity.START : Gravity.END) | Gravity.BOTTOM);
-        overlay.post(() -> {
-            if (overlay == null || params == null) return;
-            int w = Math.max(ball, overlay.getWidth());
-            int h = Math.max(ball, overlay.getHeight());
-            params.x = ballAtStart ? ballScreenX : ballScreenX + ball - w;
-            params.y = ballScreenY + ball - h;
-            if (params.x < 0) params.x = 0;
-            if (params.y < 0) params.y = 0;
-            if (params.x + w > sw) params.x = Math.max(0, sw - w);
-            int sh = screenHeight();
-            if (params.y + h > sh) params.y = Math.max(0, sh - h);
+        if (overlay == null || column == null || windows == null) return;
+        if (params.x != ballScreenX || params.y != ballScreenY) {
+            params.x = ballScreenX;
+            params.y = ballScreenY;
             moveOverlay();
-        });
+        }
+        if (ballHidden() || (!cardOpen() && !modesOpen)) {
+            if (column.getParent() != null) windows.removeViewImmediate(column);
+            return;
+        }
+        int sw = screenWidth(), sh = screenHeight(), ball = ballSize();
+        boolean opensRight = ballScreenX + ball / 2 <= sw / 2;
+        column.setGravity(opensRight ? Gravity.LEFT : Gravity.RIGHT);
+        column.measure(View.MeasureSpec.makeMeasureSpec(sw, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(sh, View.MeasureSpec.AT_MOST));
+        int w = column.getMeasuredWidth(), h = column.getMeasuredHeight();
+        int below = ballScreenY + ball + dp(4);
+        panelParams.width = w;
+        panelParams.height = h;
+        panelParams.x = Math.max(0, Math.min(sw - w, opensRight ? ballScreenX : ballScreenX + ball - w));
+        panelParams.y = ballScreenY >= h + dp(24) || sh - below < h
+            ? Math.max(0, ballScreenY - h) : below;
+        if (column.getParent() == null) windows.addView(column, panelParams);
+        else windows.updateViewLayout(column, panelParams);
     }
 
     private boolean ballHidden() {
@@ -1417,6 +1499,9 @@ public class RecognizeService extends Service {
     }
 
     private void bringBallIn() {
+        modesOpen = false;
+        if (modeRow != null) modeRow.setVisibility(View.GONE);
+        if (card != null) card.setVisibility(View.GONE);
         int ball = ballSize();
         int sw = screenWidth();
         if (ballScreenX < dp(8)) ballScreenX = dp(12);
@@ -1425,16 +1510,15 @@ public class RecognizeService extends Service {
         int maxY = Math.max(top, screenHeight() - ball - dp(8));
         if (ballScreenY < top) ballScreenY = top;
         if (ballScreenY > maxY) ballScreenY = maxY;
-        savePosition();
         placeAroundBall();
+        savePosition();
     }
 
     /** 贴到左右边时，只留一条在屏幕里，方便再拖出来。 */
     private void settleEdge() {
-        captureBall();
         int sw = screenWidth();
         int ball = ballSize();
-        int near = dp(28);
+        int near = dp(36);
         boolean left = ballScreenX < near;
         boolean right = ballScreenX + ball > sw - near;
         if (!left && !right) {
@@ -1445,16 +1529,12 @@ public class RecognizeService extends Service {
         if (modeRow != null) modeRow.setVisibility(View.GONE);
         handler.removeCallbacks(hideCard);
         if (card != null) card.setVisibility(View.GONE);
-        ballScreenX = left && !right ? dp(22) - ball : sw - dp(22);
+        ballScreenX = left && !right ? edgePeek() - ball : sw - edgePeek();
         int top = dp(8);
         int maxY = Math.max(top, screenHeight() - ball - dp(8));
         if (ballScreenY < top) ballScreenY = top;
         if (ballScreenY > maxY) ballScreenY = maxY;
-        ballAtStart = true;
-        if (column != null) column.setGravity(Gravity.START | Gravity.BOTTOM);
-        params.x = ballScreenX;
-        params.y = ballScreenY;
-        moveOverlay();
+        placeAroundBall();
         savePosition();
     }
 
@@ -1483,7 +1563,6 @@ public class RecognizeService extends Service {
             switch (event.getAction()) {
                 case MotionEvent.ACTION_DOWN:
                     moved = false;
-                    captureBall();
                     downX = event.getRawX();
                     downY = event.getRawY();
                     startX = ballScreenX;
@@ -1495,26 +1574,25 @@ public class RecognizeService extends Service {
                     if (Math.hypot(dx, dy) > dp(16)) moved = true;
                     if (moved) {
                         int ball = ballSize();
-                        int peek = dp(22);
+                        int peek = edgePeek();
                         int minX = peek - ball;
                         int maxX = screenWidth() - peek;
                         int minY = dp(8);
                         int maxY = Math.max(minY, screenHeight() - ball - dp(8));
                         ballScreenX = Math.max(minX, Math.min(maxX, startX + Math.round(dx)));
                         ballScreenY = Math.max(minY, Math.min(maxY, startY + Math.round(dy)));
-                        int w = Math.max(ball, overlay.getWidth());
-                        int h = Math.max(ball, overlay.getHeight());
-                        params.x = ballAtStart ? ballScreenX : ballScreenX + ball - w;
-                        params.y = ballScreenY + ball - h;
-                        moveOverlay();
+                        placeAroundBall();
                     }
                     return true;
                 case MotionEvent.ACTION_UP:
+                    if (moved) settleEdge();
+                    else if (ballHidden()) bringBallIn();
+                    else if (!cardOpen() && listening) showListeningCard(systemSource);
+                    else if (!cardOpen() && hasResult) showLastResult();
+                    else openModePicker();
+                    return true;
                 case MotionEvent.ACTION_CANCEL:
                     if (moved) settleEdge();
-                    else if (!cardOpen() && hasResult) showLastResult();
-                    else if (ballHidden()) bringBallIn();
-                    else openModePicker();
                     return true;
                 default:
                     return false;
